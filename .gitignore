@@ -1,0 +1,8 @@
+# 运行时生成的文件
+streams/
+.pid
+server.log
+
+# 系统文件
+.DS_Store
+Thumbs.db

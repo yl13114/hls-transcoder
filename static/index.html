@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HLS 转码播放器</title>
+<script src="hls.min.js"></script>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    background: #0f0f0f;
+    color: #e0e0e0;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .header {
+    width: 100%;
+    max-width: 900px;
+    padding: 28px 24px 10px;
+    text-align: center;
+  }
+  .header h1 { font-size: 22px; font-weight: 600; color: #fff; margin-bottom: 6px; }
+  .header p { font-size: 13px; color: #888; }
+  .input-box {
+    width: 100%;
+    max-width: 900px;
+    padding: 20px 24px;
+    display: flex; gap: 10px;
+  }
+  .input-box input {
+    flex: 1;
+    padding: 11px 16px; font-size: 14px;
+    border: 1px solid #333; border-radius: 8px;
+    background: #1a1a1a; color: #e0e0e0;
+    outline: none; transition: border-color 0.2s;
+  }
+  .input-box input:focus { border-color: #4a9eff; }
+  .input-box button {
+    padding: 11px 28px; font-size: 14px; font-weight: 600;
+    border: none; border-radius: 8px; cursor: pointer;
+    color: #fff; background: #2563eb; transition: background 0.2s;
+  }
+  .input-box button:hover { background: #1d4ed8; }
+  .input-box button:disabled { background: #333; color: #666; cursor: not-allowed; }
+  .player-wrap {
+    width: 100%; max-width: 900px;
+    padding: 0 24px 24px; position: relative;
+  }
+  .player-wrap video { width: 100%; border-radius: 10px; background: #000; }
+  .status-bar {
+    width: 100%; max-width: 900px;
+    padding: 0 24px 10px; font-size: 12px; color: #666;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .status-bar .dot { width: 8px; height: 8px; border-radius: 50%; background: #444; }
+  .status-bar .dot.online { background: #22c55e; }
+  .status-bar .dot.connecting { background: #f59e0b; animation: pulse 1s infinite; }
+  @keyframes pulse { 50% { opacity: 0.4; } }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <h1>HLS 实时转码播放器</h1>
+  <p>输入 H.265/HEVC 视频流地址，自动转码后在浏览器中播放</p>
+</div>
+
+<div class="input-box">
+  <input type="url" id="urlInput" placeholder="请输入 HLS 流地址，例如 http://IP:9094/rtp/XXXXXX/hls.m3u8">
+  <button id="playBtn" onclick="startPlay()">开始播放</button>
+</div>
+
+<div class="status-bar hidden" id="statusBar">
+  <span class="dot" id="statusDot"></span>
+  <span id="statusText"></span>
+</div>
+
+<div class="player-wrap hidden" id="playerWrap">
+  <video id="video" controls autoplay muted playsinline></video>
+</div>
+
+<script>
+let currentStreamId = null;
+let statusTimer = null;
+let hlsInstance = null;
+let playSession = 0;
+
+async function waitForFirstSegment(streamId, maxWaitMs = 120000, intervalMs = 400, cancelled) {
+  const t0 = Date.now();
+  while (!cancelled() && Date.now() - t0 < maxWaitMs) {
+    try {
+      const sr = await fetch("/api/status/" + streamId, { cache: "no-store" });
+      const sd = await sr.json();
+      if (sd.seg_count > 0) return true;
+    } catch (_) {}
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return false;
+}
+
+function tryPlay(video) {
+  video.play().catch(() => {});
+}
+
+function attachHlsToVideo(hlsUrl, video, ui) {
+  if (typeof Hls === "undefined" || !Hls.isSupported()) {
+    return false;
+  }
+  if (hlsInstance) {
+    try { hlsInstance.destroy(); } catch (_) {}
+    hlsInstance = null;
+  }
+  hlsInstance = new Hls({
+    enableWorker: false,
+    lowLatencyMode: true,
+    maxBufferLength: 12,
+    maxMaxBufferLength: 30,
+    liveSyncDurationCount: 3,
+    manifestLoadingRetryDelay: 500,
+    levelLoadingRetryDelay: 500,
+    fragLoadingRetryDelay: 500,
+    startFragPrefetch: true,
+  });
+  const st = ui.statusTextEl;
+  hlsInstance.attachMedia(video);
+  hlsInstance.loadSource(hlsUrl);
+  hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => tryPlay(video));
+  hlsInstance.on(Hls.Events.LEVEL_UPDATED, () => tryPlay(video));
+  hlsInstance.on(Hls.Events.FRAG_BUFFERED, () => tryPlay(video));
+  hlsInstance.on(Hls.Events.MANIFEST_LOADED, ui.onManifestLoaded || (() => {}));
+  let rebuilds = 0;
+  const maxRebuilds = 2;
+  hlsInstance.on(Hls.Events.ERROR, (event, data) => {
+    if (!data || !data.fatal) return;
+    try {
+      if (data.details === Hls.ErrorDetails.NETWORK_ERROR) {
+        if (st) st.textContent = "网络抖动，尝试恢复…";
+        hlsInstance.startLoad();
+      } else if (data.details === Hls.ErrorDetails.MEDIA_ERROR) {
+        if (st) st.textContent = "解码错误，尝试恢复…";
+        hlsInstance.recoverMediaError();
+      } else if (rebuilds < maxRebuilds) {
+        rebuilds++;
+        if (st) st.textContent = "播放器复位重试 (" + rebuilds + "/" + maxRebuilds + ")…";
+        hlsInstance.destroy();
+        hlsInstance = null;
+        attachHlsToVideo(hlsUrl, video, ui);
+      } else if (st) {
+        st.textContent = "播放失败（可检查控制台或确认流仍在推流）";
+      }
+    } catch (e) {
+      if (st) st.textContent = "无法恢复播放";
+    }
+    tryPlay(video);
+  });
+  return true;
+}
+
+async function startPlay() {
+  const url = document.getElementById("urlInput").value.trim();
+  if (!url) { alert("请输入视频流地址"); return; }
+
+  const mySession = ++playSession;
+  const btn = document.getElementById("playBtn");
+  const statusBar = document.getElementById("statusBar");
+  const statusDot = document.getElementById("statusDot");
+  const statusText = document.getElementById("statusText");
+  const playerWrap = document.getElementById("playerWrap");
+  const video = document.getElementById("video");
+
+  if (hlsInstance) { try { hlsInstance.destroy(); } catch (e){} hlsInstance = null; }
+  if (currentStreamId) {
+    try { fetch("/api/stop/" + currentStreamId); } catch(e){}
+    currentStreamId = null;
+  }
+  if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
+  video.removeAttribute("src");
+  video.load();
+
+  btn.disabled = true;
+  btn.textContent = "连接中...";
+  statusBar.classList.remove("hidden");
+  statusDot.className = "dot connecting";
+  statusText.textContent = "正在连接视频流...";
+
+  try {
+    const res = await fetch("/api/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: url }),
+    });
+    const data = await res.json();
+
+    if (!res.ok || data.error) {
+      statusText.textContent = "失败: " + (data.error || "未知错误");
+      statusDot.className = "dot";
+      btn.disabled = false;
+      btn.textContent = "开始播放";
+      return;
+    }
+
+    currentStreamId = data.stream_id;
+    const hlsUrl = data.hls_url;
+    playerWrap.classList.remove("hidden");
+
+    statusDot.className = "dot connecting";
+    statusText.textContent = "转码就绪中（首个 TS 写出后再拉流，通常几秒）…";
+
+    const segmentReady = await waitForFirstSegment(
+      currentStreamId, 120000, 400,
+      () => mySession !== playSession
+    );
+
+    if (mySession !== playSession) return;
+
+    if (!segmentReady) {
+      statusDot.className = "dot";
+      statusText.textContent = "超时：未收到首个转码分片。请确认源流可达、未被加密，或服务端 ffmpeg 正常。";
+      btn.disabled = false;
+      btn.textContent = "开始播放";
+      return;
+    }
+
+    if (typeof Hls !== "undefined" && Hls.isSupported()) {
+      const ui = {
+        statusTextEl: statusText,
+        onManifestLoaded: () => {
+          statusDot.className = "dot online";
+          btn.textContent = "重新播放";
+          btn.disabled = false;
+          tryPlay(video);
+        },
+      };
+      attachHlsToVideo(hlsUrl, video, ui);
+      statusText.textContent = "缓冲中 · 直播中";
+      statusDot.className = "dot online";
+    } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+      video.src = hlsUrl;
+      video.addEventListener("loadedmetadata", () => {
+        if (mySession !== playSession) return;
+        tryPlay(video);
+        statusDot.className = "dot online";
+        statusText.textContent = "直播中 (Safari)";
+        btn.textContent = "重新播放";
+        btn.disabled = false;
+      }, { once: true });
+      statusDot.className = "dot connecting";
+      statusText.textContent = "Safari 原生 HLS 加载中…";
+    } else {
+      statusText.textContent = "浏览器不支持 HLS 播放（需 Chrome + MSE/hls.js 或 Safari）";
+      statusDot.className = "dot";
+      btn.disabled = false;
+      btn.textContent = "开始播放";
+      return;
+    }
+
+    statusTimer = setInterval(async () => {
+      if (!currentStreamId || mySession !== playSession) return;
+      try {
+        const sr = await fetch("/api/status/" + currentStreamId);
+        const sd = await sr.json();
+        if (sd.status === "streaming") {
+          statusDot.className = "dot online";
+          statusText.textContent = "直播中 · 已转码 " + sd.seg_count + " 个分片";
+        }
+      } catch(e) {}
+    }, 3000);
+
+  } catch (e) {
+    statusText.textContent = "请求失败: " + e.message;
+    statusDot.className = "dot";
+    btn.disabled = false;
+    btn.textContent = "开始播放";
+  }
+}
+
+document.getElementById("urlInput").addEventListener("keydown", function(e) {
+  if (e.key === "Enter") startPlay();
+});
+</script>
+</body>
+</html>
